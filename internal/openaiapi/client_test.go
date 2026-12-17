@@ -198,9 +198,8 @@ func TestDeliverGitHubActionsSecretErrors(t *testing.T) {
 		c := NewClient("https://example.invalid/v1", fakeAdminKey, server.Client())
 		c.ConfigureGitHub(server.URL, "ghs-synthetic-token")
 		err := c.DeliverGitHubActionsSecret(context.Background(), GitHubDeliveryTarget{Repository: "owner/repo", SecretName: "OPENAI_API_KEY"}, GitHubPublicKey{KeyID: "kid", Key: "W11jhsfNfzn2h6A0E4j64UR7YBY2NU4f0NfH9li6Mm4="}, "sk-FAKE-TEST-SECRET")
-		var deliveryErr *DeliveryError
-		if !errors.As(err, &deliveryErr) || !deliveryErr.Confirmed() {
-			t.Fatalf("error = %#v, want confirmed DeliveryError", err)
+		if err == nil || errors.Is(err, ErrDeliveryUnresolved) {
+			t.Fatalf("error = %#v, want confirmed failure", err)
 		}
 	})
 	t.Run("unresolved failure on transport", func(t *testing.T) {
@@ -210,9 +209,8 @@ func TestDeliverGitHubActionsSecretErrors(t *testing.T) {
 		c := NewClient("https://example.invalid/v1", fakeAdminKey, client)
 		c.ConfigureGitHub("https://api.github.com", "ghs-synthetic-token")
 		err := c.DeliverGitHubActionsSecret(context.Background(), GitHubDeliveryTarget{Repository: "owner/repo", SecretName: "OPENAI_API_KEY"}, GitHubPublicKey{KeyID: "kid", Key: "W11jhsfNfzn2h6A0E4j64UR7YBY2NU4f0NfH9li6Mm4="}, "sk-FAKE-TEST-SECRET")
-		var deliveryErr *DeliveryError
-		if !errors.As(err, &deliveryErr) || deliveryErr.Confirmed() {
-			t.Fatalf("error = %#v, want unresolved DeliveryError", err)
+		if !errors.Is(err, ErrDeliveryUnresolved) {
+			t.Fatalf("error = %#v, want unresolved failure", err)
 		}
 		if strings.Contains(err.Error(), "sk-FAKE-TEST-SECRET") {
 			t.Fatalf("delivery error leaked secret: %v", err)

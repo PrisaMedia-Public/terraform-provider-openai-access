@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/PrisaMedia-Public/terraform-provider-openai-access/internal/openaiapi"
@@ -37,8 +38,6 @@ func TestServiceAccountAPIKeyLifecycle(t *testing.T) {
 	server := httptest.NewServer(api)
 	defer server.Close()
 	recoveryDir := t.TempDir()
-	journalPath := recoveryPath(recoveryDir, testProjectID, testAccountID)
-	var recoverySeedErr error
 	config := testConfig(server.URL+"/v1", server.URL, recoveryDir, 1250)
 
 	tfresource.UnitTest(t, tfresource.TestCase{
@@ -74,45 +73,10 @@ func TestServiceAccountAPIKeyLifecycle(t *testing.T) {
 					checkStateJSONHasNoSecret(testAPIKey),
 				),
 			},
-			{
-				ResourceName:      "openaiaccess_service_account_api_key.test",
-				ImportState:       true,
-				ImportStateVerify: true,
-				ImportStateVerifyIgnore: []string{
-					"delivery_target",
-					"delivery_target.%",
-					"delivery_target.repository",
-					"delivery_target.secret_name",
-				},
-				ImportStateId: testProjectID + "/" + testAccountID + "/" + testKeyID,
-				PreConfig: func() {
-					record, path, err := reserveRecovery(recoveryDir, testProjectID, testAccountID, 1250)
-					if err != nil {
-						recoverySeedErr = err
-						return
-					}
-					recoverySeedErr = setRecoveryKeyID(path, record, testKeyID)
-				},
-				ImportStateCheck: func(states []*terraform.InstanceState) error {
-					if recoverySeedErr != nil {
-						return recoverySeedErr
-					}
-					if len(states) != 1 {
-						return fmt.Errorf("imported instances = %d, want 1", len(states))
-					}
-					if strings.Contains(states[0].String(), testAPIKey) {
-						return fmt.Errorf("imported state leaked secret %q", testAPIKey)
-					}
-					if _, err := os.Stat(journalPath); err != nil {
-						return fmt.Errorf("active imported key cleared its recovery record: %w", err)
-					}
-					return nil
-				},
-			},
 		},
 	})
-	if api.createCount != 1 {
-		t.Fatalf("create requests after import/read = %d, want 1", api.createCount)
+	if api.createCount != 1 || api.deleteCount != 1 {
+		t.Fatalf("create/delete requests = %d/%d, want 1/1", api.createCount, api.deleteCount)
 	}
 }
 
@@ -158,22 +122,88 @@ func TestFailedRollbackBlocksRetry(t *testing.T) {
 }
 
 func TestUncertainCreateBlocksRetry(t *testing.T) {
+	for _, status := range []int{http.StatusInternalServerError, http.StatusRequestTimeout, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			api := newFakeOpenAI()
+			api.createStatus = status
+			server := httptest.NewServer(api)
+			defer server.Close()
+			config := testConfig(server.URL+"/v1", server.URL, t.TempDir(), 1250)
+
+			tfresource.UnitTest(t, tfresource.TestCase{
+				ProtoV6ProviderFactories: testProviderFactory(),
+				Steps: []tfresource.TestStep{
+					{Config: config, ExpectError: regexp.MustCompile("outcome is unresolved")},
+					{Config: config, ExpectError: regexp.MustCompile("creation blocked")},
+				},
+			})
+			if got := api.createCount; got != 1 {
+				t.Fatalf("create requests = %d, want only one after uncertain outcome", got)
+			}
+		})
+	}
+}
+
+func TestRejectedCreateCanRetry(t *testing.T) {
 	api := newFakeOpenAI()
-	api.createStatus = http.StatusInternalServerError
+	api.createStatus = http.StatusForbidden
 	server := httptest.NewServer(api)
 	defer server.Close()
-	recoveryDir := t.TempDir()
-	config := testConfig(server.URL+"/v1", server.URL, recoveryDir, 1250)
-
+	config := testConfig(server.URL+"/v1", server.URL, t.TempDir(), 1250)
 	tfresource.UnitTest(t, tfresource.TestCase{
 		ProtoV6ProviderFactories: testProviderFactory(),
 		Steps: []tfresource.TestStep{
-			{Config: config, ExpectError: regexp.MustCompile("outcome is unresolved")},
-			{Config: config, ExpectError: regexp.MustCompile("creation blocked")},
+			{Config: config, ExpectError: regexp.MustCompile("OpenAI API returned HTTP status 403")},
+			{Config: config, ExpectError: regexp.MustCompile("OpenAI API returned HTTP status 403")},
 		},
 	})
-	if got := api.createCount; got != 1 {
-		t.Fatalf("create requests = %d, want only one after uncertain outcome", got)
+	if api.createCount != 2 {
+		t.Fatalf("create requests = %d, want 2", api.createCount)
+	}
+}
+
+func TestSameAccountDifferentDestinationsCanCreateTogether(t *testing.T) {
+	api := newFakeOpenAI()
+	bothDelivering := make(chan struct{})
+	var deliveries atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			if deliveries.Add(1) == 2 {
+				close(bothDelivering)
+			}
+			select {
+			case <-bothDelivering:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		api.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	config := testConfig(server.URL+"/v1", server.URL, t.TempDir(), 1250) + testResourceConfig("other", "OTHER_SECRET", 1250)
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactory(),
+		Steps: []tfresource.TestStep{{
+			Config: config,
+			Check:  checkRequestCounts(api, 2, 0, 0, 2, 2),
+		}},
+	})
+}
+
+func TestInvalidSecretNameFailsInPlan(t *testing.T) {
+	api := newFakeOpenAI()
+	server := httptest.NewServer(api)
+	defer server.Close()
+	config := testConfig(server.URL+"/v1", server.URL, t.TempDir(), 1250)
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactory(),
+		Steps: []tfresource.TestStep{
+			{Config: strings.Replace(config, testSecret, "1invalid", 1), PlanOnly: true, ExpectError: regexp.MustCompile("Invalid delivery_target.secret_name")},
+			{Config: strings.Replace(config, testSecret, "gItHuB_secret", 1), PlanOnly: true, ExpectError: regexp.MustCompile("Invalid delivery_target.secret_name")},
+		},
+	})
+	if api.publicKeyCount != 0 || api.createCount != 0 {
+		t.Fatal("invalid secret name caused an API request")
 	}
 }
 
@@ -197,7 +227,7 @@ func TestDeliveryFailureRevokesOnlyNewKey(t *testing.T) {
 
 func TestPublicKeyValidationFailureSkipsKeyCreation(t *testing.T) {
 	api := newFakeOpenAI()
-	api.publicKeyStatus = http.StatusForbidden
+	api.publicKey = "not-base64!"
 	server := httptest.NewServer(api)
 	defer server.Close()
 
@@ -270,7 +300,7 @@ func TestDeleteClearsOnlyMatchingRecoveryRecord(t *testing.T) {
 			server := httptest.NewServer(api)
 			defer server.Close()
 			recoveryDir := t.TempDir()
-			journalPath := recoveryPath(recoveryDir, testProjectID, testAccountID)
+			journalPath := recoveryPath(recoveryDir, testProjectID, testAccountID, testRepo, testSecret)
 			tfresource.UnitTest(t, tfresource.TestCase{
 				ProtoV6ProviderFactories: testProviderFactory(),
 				Steps: []tfresource.TestStep{{
@@ -283,7 +313,7 @@ func TestDeleteClearsOnlyMatchingRecoveryRecord(t *testing.T) {
 								return err
 							}
 						}
-						record, path, err := reserveRecovery(recoveryDir, testProjectID, testAccountID, 1250)
+						record, path, err := reserveRecovery(recoveryDir, testProjectID, testAccountID, testRepo, testSecret, 1250)
 						if err != nil {
 							return err
 						}
@@ -305,14 +335,14 @@ func TestDeleteClearsOnlyMatchingRecoveryRecord(t *testing.T) {
 	}
 }
 
-func TestDeleteGetNotFoundClearsMatchingRecoveryRecord(t *testing.T) {
+func TestDeleteNotFoundClearsMatchingRecoveryRecord(t *testing.T) {
 	api := newFakeOpenAI()
-	api.missing = true
+	api.deleteStatus = http.StatusNotFound
 	server := httptest.NewServer(api)
 	defer server.Close()
 	recoveryDir := t.TempDir()
-	journalPath := recoveryPath(recoveryDir, testProjectID, testAccountID)
-	record, path, err := reserveRecovery(recoveryDir, testProjectID, testAccountID, 1250)
+	journalPath := recoveryPath(recoveryDir, testProjectID, testAccountID, testRepo, testSecret)
+	record, path, err := reserveRecovery(recoveryDir, testProjectID, testAccountID, testRepo, testSecret, 1250)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,10 +361,10 @@ func TestDeleteGetNotFoundClearsMatchingRecoveryRecord(t *testing.T) {
 		t.Fatalf("delete diagnostics: %v", resp.Diagnostics)
 	}
 	if _, err := os.Stat(journalPath); !os.IsNotExist(err) {
-		t.Fatalf("matching recovery record remains after GET 404: %v", err)
+		t.Fatalf("matching recovery record remains after DELETE 404: %v", err)
 	}
-	if api.deleteCount != 0 {
-		t.Fatalf("DELETE requests = %d, want none after GET 404", api.deleteCount)
+	if api.getCount != 0 || api.deleteCount != 1 {
+		t.Fatalf("GET/DELETE requests = %d/%d, want 0/1", api.getCount, api.deleteCount)
 	}
 }
 
@@ -343,7 +373,7 @@ func TestDeleteWarnsWhenRecoveryCleanupFails(t *testing.T) {
 	server := httptest.NewServer(api)
 	defer server.Close()
 	recoveryDir := t.TempDir()
-	journalPath := recoveryPath(recoveryDir, testProjectID, testAccountID)
+	journalPath := recoveryPath(recoveryDir, testProjectID, testAccountID, testRepo, testSecret)
 	if err := os.WriteFile(journalPath, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +435,7 @@ func TestInactiveKeyIsRemovedFromState(t *testing.T) {
 				ExpectNonEmptyPlan: true,
 				PreConfig: func() {
 					api.status = "inactive"
-					record, path, err := reserveRecovery(recoveryDir, testProjectID, testAccountID, 1250)
+					record, path, err := reserveRecovery(recoveryDir, testProjectID, testAccountID, testRepo, testSecret, 1250)
 					if err != nil {
 						recoverySeedErr = err
 						return
@@ -465,8 +495,8 @@ func TestRemoteLimitStateSentinel(t *testing.T) {
 		wantInterval string
 	}{
 		{name: "missing", wantCurrency: "USD", wantInterval: "month"},
-		{name: "unsupported currency", limit: &openaiapi.SpendLimit{ThresholdAmount: 1250, Currency: "EUR", Interval: "month"}, wantCurrency: "EUR", wantInterval: "month"},
-		{name: "unsupported interval", limit: &openaiapi.SpendLimit{ThresholdAmount: 1250, Currency: "USD", Interval: "day"}, wantCurrency: "USD", wantInterval: "day"},
+		{name: "unsupported currency", limit: &openaiapi.SpendLimit{ThresholdAmount: 1250, Currency: "EUR", Interval: "month"}, wantCurrency: "USD", wantInterval: "month"},
+		{name: "unsupported interval", limit: &openaiapi.SpendLimit{ThresholdAmount: 1250, Currency: "USD", Interval: "day"}, wantCurrency: "USD", wantInterval: "month"},
 		{name: "non-positive amount", limit: &openaiapi.SpendLimit{ThresholdAmount: 0, Currency: "USD", Interval: "month"}, wantCurrency: "USD", wantInterval: "month"},
 		{name: "valid changed amount", limit: &openaiapi.SpendLimit{ThresholdAmount: 500, Currency: "USD", Interval: "month"}, wantAmount: 500, wantCurrency: "USD", wantInterval: "month"},
 	} {
@@ -598,8 +628,12 @@ provider "openaiaccess" {
   github_base_url = %q
   recovery_dir    = %q
 }
+`, baseURL, githubBaseURL, recoveryDir) + testResourceConfig("test", testSecret, cents)
+}
 
-resource "openaiaccess_service_account_api_key" "test" {
+func testResourceConfig(name, secret string, cents int64) string {
+	return fmt.Sprintf(`
+resource "openaiaccess_service_account_api_key" %q {
   project_id         = %q
   service_account_id = %q
   spend_limit = {
@@ -612,20 +646,21 @@ resource "openaiaccess_service_account_api_key" "test" {
     secret_name = %q
   }
 }
-`, baseURL, githubBaseURL, recoveryDir, testProjectID, testAccountID, cents, testRepo, testSecret)
+`, name, testProjectID, testAccountID, cents, testRepo, secret)
 }
 
 type fakeOpenAI struct {
 	mu               sync.Mutex
 	limit            int64
 	createCount      int
+	getCount         int
 	deleteCount      int
 	updateCount      int
 	publicKeyCount   int
 	deliveryCount    int
 	createStatus     int
 	deleteStatus     int
-	publicKeyStatus  int
+	publicKey        string
 	deliveryStatus   int
 	mismatchLimit    bool
 	missing          bool
@@ -649,19 +684,20 @@ func (f *fakeOpenAI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
+	keyPath := "/v1/organization/projects/" + testProjectID + "/api_keys/" + testKeyID
+	isKeyPath := r.URL.Path == keyPath || r.URL.Path == keyPath+"_2"
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/owner/repo/actions/secrets/public-key":
 		f.publicKeyCount++
-		if f.publicKeyStatus != 0 {
-			w.WriteHeader(f.publicKeyStatus)
-			_, _ = w.Write([]byte(`{"message":"synthetic"}`))
-			return
+		key := f.publicKey
+		if key == "" {
+			key = "W11jhsfNfzn2h6A0E4j64UR7YBY2NU4f0NfH9li6Mm4="
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"key_id": "kid_synthetic",
-			"key":    "W11jhsfNfzn2h6A0E4j64UR7YBY2NU4f0NfH9li6Mm4=",
+			"key":    key,
 		})
-	case r.Method == http.MethodPut && r.URL.Path == "/repos/owner/repo/actions/secrets/"+testSecret:
+	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/repos/owner/repo/actions/secrets/"):
 		f.deliveryCount++
 		if f.deliveryStatus != 0 {
 			w.WriteHeader(f.deliveryStatus)
@@ -703,8 +739,12 @@ func (f *fakeOpenAI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.mismatchLimit {
 			f.limit--
 		}
+		keyID := testKeyID
+		if f.createCount == 2 {
+			keyID += "_2"
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":    testKeyID,
+			"id":    keyID,
 			"value": testAPIKey,
 			"spend_limit": map[string]any{
 				"threshold_amount": f.limit,
@@ -712,12 +752,15 @@ func (f *fakeOpenAI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"interval":         request.Limit.Interval,
 			},
 		})
-	case r.Method == http.MethodGet && r.URL.Path == "/v1/organization/projects/"+testProjectID+"/api_keys/"+testKeyID:
+	case r.Method == http.MethodGet && isKeyPath:
+		f.getCount++
 		if f.missing {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(f.keyMetadata())
+		metadata := f.keyMetadata()
+		metadata["id"] = testKeyID + strings.TrimPrefix(r.URL.Path, keyPath)
+		_ = json.NewEncoder(w).Encode(metadata)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/organization/projects/"+testProjectID+"/api_keys/"+testKeyID:
 		var request struct {
 			SpendLimit struct {
@@ -733,14 +776,14 @@ func (f *fakeOpenAI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.currency = "USD"
 		f.interval = "month"
 		_ = json.NewEncoder(w).Encode(f.keyMetadata())
-	case r.Method == http.MethodDelete && r.URL.Path == "/v1/organization/projects/"+testProjectID+"/api_keys/"+testKeyID:
+	case r.Method == http.MethodDelete && isKeyPath:
 		f.deleteCount++
 		if f.deleteStatus != 0 {
 			w.WriteHeader(f.deleteStatus)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":      testKeyID,
+			"id":      testKeyID + strings.TrimPrefix(r.URL.Path, keyPath),
 			"deleted": true,
 			"object":  "organization.project.api_key.deleted",
 		})

@@ -8,7 +8,7 @@ import (
 
 func TestRecoveryRecordBlocksUntilMatchingStateIsRead(t *testing.T) {
 	dir := t.TempDir()
-	record, path, err := reserveRecovery(dir, "proj_synthetic", "svcacct_synthetic", 1250)
+	record, path, err := reserveRecovery(dir, testProjectID, testAccountID, testRepo, testSecret, 1250)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func TestRecoveryRecordBlocksUntilMatchingStateIsRead(t *testing.T) {
 	if strings.Contains(string(raw), "sk-synthetic") || strings.Contains(string(raw), "api_key") {
 		t.Fatalf("recovery record contains a key: %s", raw)
 	}
-	if _, _, err := reserveRecovery(dir, "proj_synthetic", "svcacct_synthetic", 1250); err == nil {
+	if _, _, err := reserveRecovery(dir, testProjectID, testAccountID, testRepo, testSecret, 1250); err == nil {
 		t.Fatal("second create was not blocked")
 	}
 	if err := setRecoveryKeyID(path, record, "key_synthetic"); err != nil {
@@ -49,11 +49,11 @@ func TestRecoveryRecordBlocksUntilMatchingStateIsRead(t *testing.T) {
 
 func TestMalformedRecoveryRecordFailsClosed(t *testing.T) {
 	dir := t.TempDir()
-	path := recoveryPath(dir, "project", "account")
+	path := recoveryPath(dir, testProjectID, testAccountID, testRepo, testSecret)
 	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := reserveRecovery(dir, "project", "account", 100); err == nil {
+	if _, _, err := reserveRecovery(dir, testProjectID, testAccountID, testRepo, testSecret, 100); err == nil {
 		t.Fatal("malformed record did not block a create")
 	}
 }

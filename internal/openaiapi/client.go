@@ -34,24 +34,12 @@ type statusError struct{ code int }
 type responseSizeError struct{}
 type gitHubAPIError struct{ statusCode int }
 
-type DeliveryError struct {
-	confirmed bool
-	message   string
-}
+var ErrDeliveryUnresolved = errors.New("GitHub secret delivery outcome is unresolved")
 
 func (e *statusError) Error() string     { return "HTTP response error" }
 func (*responseSizeError) Error() string { return "response size limit exceeded" }
 func (e *gitHubAPIError) Error() string {
 	return fmt.Sprintf("GitHub API returned HTTP status %d", e.statusCode)
-}
-func (e *gitHubAPIError) StatusCode() int { return e.statusCode }
-
-func (e *DeliveryError) Error() string {
-	return e.message
-}
-
-func (e *DeliveryError) Confirmed() bool {
-	return e != nil && e.confirmed
 }
 
 func (e *APIError) Error() string {
@@ -117,7 +105,7 @@ func NewClient(baseURL, adminKey string, httpClient *http.Client) *Client {
 				if len(body) > maxResponseBytes {
 					return nil, &responseSizeError{}
 				}
-				response.Body = io.NopCloser(strings.NewReader(string(body)))
+				response.Body = io.NopCloser(bytes.NewReader(body))
 			}
 			if err == nil && (response.StatusCode < 200 || response.StatusCode >= 300) {
 				response.Body.Close()
@@ -205,8 +193,12 @@ func (c *Client) GetGitHubRepoPublicKey(ctx context.Context, repository string) 
 		return GitHubPublicKey{}, fmt.Errorf("GitHub API response exceeded the size limit")
 	}
 	var key GitHubPublicKey
-	if err := json.Unmarshal(body, &key); err != nil || key.KeyID == "" || key.Key == "" {
+	if err := json.Unmarshal(body, &key); err != nil || key.KeyID == "" {
 		return GitHubPublicKey{}, fmt.Errorf("GitHub API returned invalid JSON")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(key.Key)
+	if err != nil || len(decoded) != 32 {
+		return GitHubPublicKey{}, fmt.Errorf("GitHub API returned an invalid public key")
 	}
 	return key, nil
 }
@@ -214,43 +206,43 @@ func (c *Client) GetGitHubRepoPublicKey(ctx context.Context, repository string) 
 func (c *Client) DeliverGitHubActionsSecret(ctx context.Context, target GitHubDeliveryTarget, publicKey GitHubPublicKey, secretValue string) error {
 	owner, repo, err := splitRepository(target.Repository)
 	if err != nil {
-		return &DeliveryError{confirmed: true, message: "invalid delivery repository"}
+		return errors.New("invalid delivery repository")
 	}
 	if strings.TrimSpace(target.SecretName) == "" {
-		return &DeliveryError{confirmed: true, message: "invalid delivery secret name"}
+		return errors.New("invalid delivery secret name")
 	}
 	decoded, err := base64.StdEncoding.DecodeString(publicKey.Key)
 	if err != nil || len(decoded) != 32 {
-		return &DeliveryError{confirmed: true, message: "invalid GitHub public key"}
+		return errors.New("invalid GitHub public key")
 	}
 	var recipient [32]byte
 	copy(recipient[:], decoded)
 	encryptedValue, err := box.SealAnonymous(nil, []byte(secretValue), &recipient, rand.Reader)
 	if err != nil {
-		return &DeliveryError{confirmed: true, message: "unable to encrypt key for GitHub delivery"}
+		return errors.New("unable to encrypt key for GitHub delivery")
 	}
 	payload, err := json.Marshal(map[string]string{
 		"encrypted_value": base64.StdEncoding.EncodeToString(encryptedValue),
 		"key_id":          publicKey.KeyID,
 	})
 	if err != nil {
-		return &DeliveryError{confirmed: true, message: "unable to prepare GitHub delivery request"}
+		return errors.New("unable to prepare GitHub delivery request")
 	}
-	endpoint, err := c.gitHubURL("/repos/%s/%s/actions/secrets/%s", owner, repo, url.PathEscape(target.SecretName))
+	endpoint, err := c.gitHubURL("/repos/%s/%s/actions/secrets/%s", owner, repo, target.SecretName)
 	if err != nil {
-		return &DeliveryError{confirmed: true, message: "invalid GitHub API base URL"}
+		return errors.New("invalid GitHub API base URL")
 	}
 	req, err := c.newGitHubRequest(ctx, http.MethodPut, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return &DeliveryError{confirmed: true, message: "invalid GitHub delivery configuration"}
+		return errors.New("invalid GitHub delivery configuration")
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return &DeliveryError{confirmed: false, message: "GitHub secret delivery outcome is unresolved"}
+		return ErrDeliveryUnresolved
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &DeliveryError{confirmed: true, message: "GitHub secret delivery failed"}
+		return errors.New("GitHub secret delivery failed")
 	}
 	return nil
 }
@@ -306,7 +298,7 @@ func splitRepository(repository string) (string, string, error) {
 	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
 		return "", "", fmt.Errorf("invalid repository")
 	}
-	return url.PathEscape(parts[0]), url.PathEscape(parts[1]), nil
+	return parts[0], parts[1], nil
 }
 
 func (c *Client) gitHubURL(format string, args ...any) (string, error) {

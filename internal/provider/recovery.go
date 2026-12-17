@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -17,18 +19,23 @@ type recoveryRecord struct {
 	OperationID     string    `json:"operation_id"`
 	ProjectID       string    `json:"project_id"`
 	ServiceAccount  string    `json:"service_account_id"`
+	Repository      string    `json:"repository"`
+	SecretName      string    `json:"secret_name"`
 	SpendLimitCents int64     `json:"spend_limit_cents"`
 	StartedAt       time.Time `json:"started_at"`
 	KeyID           string    `json:"key_id,omitempty"`
 }
 
-func recoveryPath(dir, projectID, serviceAccountID string) string {
-	sum := sha256.Sum256([]byte(projectID + "\x00" + serviceAccountID))
+var errUnresolvedIssuance = errors.New("unresolved issuance record exists")
+
+func recoveryPath(dir, projectID, serviceAccountID, repository, secretName string) string {
+	identity, _ := json.Marshal([4]string{projectID, serviceAccountID, strings.ToLower(repository), strings.ToUpper(secretName)})
+	sum := sha256.Sum256(identity)
 	return filepath.Join(dir, hex.EncodeToString(sum[:])+".json")
 }
 
-func reserveRecovery(dir, projectID, serviceAccountID string, limit int64) (recoveryRecord, string, error) {
-	path := recoveryPath(dir, projectID, serviceAccountID)
+func reserveRecovery(dir, projectID, serviceAccountID, repository, secretName string, limit int64) (recoveryRecord, string, error) {
+	path := recoveryPath(dir, projectID, serviceAccountID, repository, secretName)
 	opID := make([]byte, 16)
 	if _, err := rand.Read(opID); err != nil {
 		return recoveryRecord{}, "", fmt.Errorf("create recovery operation id")
@@ -38,13 +45,15 @@ func reserveRecovery(dir, projectID, serviceAccountID string, limit int64) (reco
 		OperationID:     hex.EncodeToString(opID),
 		ProjectID:       projectID,
 		ServiceAccount:  serviceAccountID,
+		Repository:      repository,
+		SecretName:      secretName,
 		SpendLimitCents: limit,
 		StartedAt:       time.Now().UTC(),
 	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if os.IsExist(err) {
-			return recoveryRecord{}, path, fmt.Errorf("unresolved issuance record exists")
+			return recoveryRecord{}, path, errUnresolvedIssuance
 		}
 		return recoveryRecord{}, path, fmt.Errorf("create recovery record")
 	}

@@ -10,7 +10,6 @@ import (
 
 	"github.com/PrisaMedia-Public/terraform-provider-openai-access/internal/openaiapi"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -56,8 +55,9 @@ func (r *serviceAccountAPIKeyResource) Schema(_ context.Context, _ resource.Sche
 		MarkdownDescription: "Creates and manages one API key for an existing OpenAI project service account and delivers it directly to a GitHub Actions repository secret.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				Computed:    true,
-				Description: "OpenAI API key identifier.",
+				Computed:      true,
+				Description:   "OpenAI API key identifier.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"project_id": schema.StringAttribute{
 				Required: true,
@@ -108,7 +108,7 @@ func (r *serviceAccountAPIKeyResource) Schema(_ context.Context, _ resource.Sche
 						PlanModifiers: []planmodifier.String{
 							stringplanmodifier.RequiresReplace(),
 						},
-						Validators: []validator.String{nonEmptyStringValidator{AttributeName: "secret_name"}},
+						Validators: []validator.String{secretNameValidator{}},
 					},
 				},
 			},
@@ -139,20 +139,16 @@ func (r *serviceAccountAPIKeyResource) Create(ctx context.Context, req resource.
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if data.SpendLimit == nil || data.DeliveryTarget == nil {
-		resp.Diagnostics.AddError("Invalid resource configuration", "Both spend_limit and delivery_target are required.")
-		return
-	}
 	publicKey, err := r.client.GetGitHubRepoPublicKey(ctx, data.DeliveryTarget.Repository.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to validate GitHub delivery target", "The provider could not fetch the repository Actions public key before issuing a new OpenAI key.")
 		return
 	}
 
-	record, journalPath, err := reserveRecovery(r.recoveryDir, data.ProjectID.ValueString(), data.ServiceAccountID.ValueString(), data.SpendLimit.AmountCents.ValueInt64())
+	record, journalPath, err := reserveRecovery(r.recoveryDir, data.ProjectID.ValueString(), data.ServiceAccountID.ValueString(), data.DeliveryTarget.Repository.ValueString(), data.DeliveryTarget.SecretName.ValueString(), data.SpendLimit.AmountCents.ValueInt64())
 	if err != nil {
-		if strings.Contains(err.Error(), "unresolved issuance") {
-			resp.Diagnostics.AddError("OpenAI key creation blocked", "An earlier issuance attempt for this service account is unresolved. Reconcile the non-secret record in recovery_dir before retrying.")
+		if errors.Is(err, errUnresolvedIssuance) {
+			resp.Diagnostics.AddError("OpenAI key creation blocked", "An earlier issuance attempt for this service account and delivery target is unresolved. Reconcile the non-secret record in recovery_dir before retrying.")
 		} else {
 			resp.Diagnostics.AddError("Unable to protect key creation", "The provider could not persist its recovery record, so it did not send a create request.")
 		}
@@ -161,6 +157,17 @@ func (r *serviceAccountAPIKeyResource) Create(ctx context.Context, req resource.
 
 	created, err := r.client.CreateServiceAccountKey(ctx, data.ProjectID.ValueString(), data.ServiceAccountID.ValueString(), data.SpendLimit.AmountCents.ValueInt64())
 	if err != nil {
+		var apiErr *openaiapi.APIError
+		if errors.As(err, &apiErr) {
+			status := apiErr.StatusCode()
+			if status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
+				if err := clearRecovery(journalPath, record.OperationID); err != nil {
+					resp.Diagnostics.AddWarning("Could not clear recovery record", orphanedRecovery)
+				}
+				resp.Diagnostics.AddError("Unable to create OpenAI API key", apiErr.Error())
+				return
+			}
+		}
 		resp.Diagnostics.AddError("OpenAI key creation outcome is unresolved", "The create request failed or its outcome could not be confirmed. No key value was stored in the recovery record. Reconcile the attempt before retrying.")
 		return
 	}
@@ -183,7 +190,7 @@ func (r *serviceAccountAPIKeyResource) Create(ctx context.Context, req resource.
 		Repository: data.DeliveryTarget.Repository.ValueString(),
 		SecretName: data.DeliveryTarget.SecretName.ValueString(),
 	}, publicKey, created.Value); err != nil {
-		if deliveryFailedWithConfirmation(err) {
+		if !errors.Is(err, openaiapi.ErrDeliveryUnresolved) {
 			r.rollbackCreatedKey(ctx, data.ProjectID.ValueString(), created.ID, journalPath, record, &resp.Diagnostics)
 			resp.Diagnostics.AddError("GitHub secret delivery failed", "The provider confirmed that GitHub did not accept the secret and attempted to revoke only the newly created key.")
 			return
@@ -198,11 +205,15 @@ func (r *serviceAccountAPIKeyResource) Create(ctx context.Context, req resource.
 		return
 	}
 	if err := clearRecovery(journalPath, record.OperationID); err != nil {
-		resp.Diagnostics.AddWarning("Could not clear recovery record", "The key was created and delivered, but the non-secret recovery record could not be removed.")
+		resp.Diagnostics.AddWarning("Could not clear recovery record", orphanedRecovery)
 	}
 }
 
 func (r *serviceAccountAPIKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if r.client == nil {
+		resp.Diagnostics.AddError("Provider not configured", "The OpenAI API key resource is not configured.")
+		return
+	}
 	var data apiKeyModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() || data.ID.IsNull() || data.ID.ValueString() == "" {
@@ -211,7 +222,7 @@ func (r *serviceAccountAPIKeyResource) Read(ctx context.Context, req resource.Re
 	metadata, err := r.client.GetProjectKey(ctx, data.ProjectID.ValueString(), data.ID.ValueString())
 	if isHTTPStatus(err, http.StatusNotFound) {
 		resp.State.RemoveResource(ctx)
-		if err := clearMatchingRecovery(recoveryPath(r.recoveryDir, data.ProjectID.ValueString(), data.ServiceAccountID.ValueString()), data.ID.ValueString()); err != nil {
+		if err := clearMatchingRecovery(recoveryPath(r.recoveryDir, data.ProjectID.ValueString(), data.ServiceAccountID.ValueString(), data.DeliveryTarget.Repository.ValueString(), data.DeliveryTarget.SecretName.ValueString()), data.ID.ValueString()); err != nil {
 			resp.Diagnostics.AddWarning("Could not clear issuance recovery record", "The key is absent, but its matching recovery record could not be removed.")
 		}
 		return
@@ -230,7 +241,7 @@ func (r *serviceAccountAPIKeyResource) Read(ctx context.Context, req resource.Re
 	}
 	switch metadata.Status {
 	case "inactive":
-		if err := clearMatchingRecovery(recoveryPath(r.recoveryDir, data.ProjectID.ValueString(), data.ServiceAccountID.ValueString()), metadata.ID); err != nil {
+		if err := clearMatchingRecovery(recoveryPath(r.recoveryDir, data.ProjectID.ValueString(), data.ServiceAccountID.ValueString(), data.DeliveryTarget.Repository.ValueString(), data.DeliveryTarget.SecretName.ValueString()), metadata.ID); err != nil {
 			resp.Diagnostics.AddWarning("Could not clear issuance recovery record", "The key is inactive, but its matching recovery record could not be removed.")
 		}
 		resp.State.RemoveResource(ctx)
@@ -246,32 +257,13 @@ func (r *serviceAccountAPIKeyResource) Read(ctx context.Context, req resource.Re
 }
 
 func (r *serviceAccountAPIKeyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	if r.client == nil {
+		resp.Diagnostics.AddError("Provider not configured", "The OpenAI API key resource is not configured.")
+		return
+	}
 	var data apiKeyModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
-		return
-	}
-	if data.SpendLimit == nil {
-		resp.Diagnostics.AddError("Invalid spend_limit", "The spend_limit block is required.")
-		return
-	}
-	var prior apiKeyModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	data.ID = prior.ID
-	current, err := r.client.GetProjectKey(ctx, data.ProjectID.ValueString(), data.ID.ValueString())
-	if isHTTPStatus(err, http.StatusNotFound) {
-		resp.Diagnostics.AddError("OpenAI API key not found", "The key no longer exists and cannot be updated.")
-		return
-	}
-	if err != nil {
-		resp.Diagnostics.AddError("Unable to verify OpenAI API key owner", "The provider did not update a key because it could not confirm its owner.")
-		return
-	}
-	if current.ID != data.ID.ValueString() || current.OwnerType != "service_account" || current.OwnerID != data.ServiceAccountID.ValueString() {
-		resp.Diagnostics.AddError("OpenAI API key owner mismatch", "The key does not belong to the configured service account.")
 		return
 	}
 	metadata, err := r.client.UpdateProjectKeyLimit(ctx, data.ProjectID.ValueString(), data.ID.ValueString(), data.SpendLimit.AmountCents.ValueInt64())
@@ -291,45 +283,25 @@ func (r *serviceAccountAPIKeyResource) Update(ctx context.Context, req resource.
 }
 
 func (r *serviceAccountAPIKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	if r.client == nil {
+		resp.Diagnostics.AddError("Provider not configured", "The OpenAI API key resource is not configured.")
+		return
+	}
 	var data apiKeyModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
-		return
-	}
-	metadata, err := r.client.GetProjectKey(ctx, data.ProjectID.ValueString(), data.ID.ValueString())
-	if isHTTPStatus(err, http.StatusNotFound) {
-		if err := clearMatchingRecovery(recoveryPath(r.recoveryDir, data.ProjectID.ValueString(), data.ServiceAccountID.ValueString()), data.ID.ValueString()); err != nil {
-			resp.Diagnostics.AddWarning("Could not clear issuance recovery record", "The key is absent, but its matching recovery record could not be removed.")
-		}
-		return
-	}
-	if err != nil {
-		resp.Diagnostics.AddError("Unable to verify OpenAI API key owner", "The provider did not revoke a key because it could not confirm its owner.")
-		return
-	}
-	if metadata.ID != data.ID.ValueString() || metadata.OwnerType != "service_account" || metadata.OwnerID != data.ServiceAccountID.ValueString() {
-		resp.Diagnostics.AddError("OpenAI API key owner mismatch", "The key does not belong to the configured service account; it was not revoked.")
 		return
 	}
 	if err := r.client.DeleteProjectKey(ctx, data.ProjectID.ValueString(), data.ID.ValueString()); err != nil && !isHTTPStatus(err, http.StatusNotFound) {
 		resp.Diagnostics.AddError("Unable to revoke OpenAI API key", "The provider could not confirm key revocation.")
 		return
 	}
-	if err := clearMatchingRecovery(recoveryPath(r.recoveryDir, data.ProjectID.ValueString(), data.ServiceAccountID.ValueString()), data.ID.ValueString()); err != nil {
+	if err := clearMatchingRecovery(recoveryPath(r.recoveryDir, data.ProjectID.ValueString(), data.ServiceAccountID.ValueString(), data.DeliveryTarget.Repository.ValueString(), data.DeliveryTarget.SecretName.ValueString()), data.ID.ValueString()); err != nil {
 		resp.Diagnostics.AddWarning("Could not clear issuance recovery record", "Key revocation was confirmed, but its matching recovery record could not be removed.")
 	}
 }
 
-func (r *serviceAccountAPIKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		resp.Diagnostics.AddError("Invalid import identifier", "Use project_id/service_account_id/api_key_id.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("project_id"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("service_account_id"), parts[1])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), parts[2])...)
-}
+const orphanedRecovery = "The orphaned recovery record blocks new issuance for this destination until it is manually removed after reconciliation."
 
 func (r *serviceAccountAPIKeyResource) rollbackCreatedKey(ctx context.Context, projectID, keyID, journalPath string, record recoveryRecord, diags *diag.Diagnostics) {
 	err := r.client.DeleteProjectKey(ctx, projectID, keyID)
@@ -338,12 +310,12 @@ func (r *serviceAccountAPIKeyResource) rollbackCreatedKey(ctx context.Context, p
 		return
 	}
 	if err := clearRecovery(journalPath, record.OperationID); err != nil {
-		diags.AddWarning("Could not clear recovery record", "Key revocation was confirmed, but the non-secret recovery record could not be removed.")
+		diags.AddWarning("Could not clear recovery record", orphanedRecovery)
 	}
 }
 
 func matchesLimit(limit *openaiapi.SpendLimit, expected spendLimitModel) bool {
-	if limit == nil || expected.AmountCents.IsNull() || expected.Currency.IsNull() || expected.Interval.IsNull() {
+	if limit == nil {
 		return false
 	}
 	return limit.ThresholdAmount == expected.AmountCents.ValueInt64() &&
@@ -356,42 +328,11 @@ func supportedLimit(limit *openaiapi.SpendLimit) bool {
 }
 
 func remoteLimitStateValue(limit *openaiapi.SpendLimit) spendLimitModel {
-	if limit == nil {
-		return spendLimitModel{
-			AmountCents: types.Int64Value(0),
-			Currency:    types.StringValue("USD"),
-			Interval:    types.StringValue("month"),
-		}
-	}
+	amount := int64(0)
 	if supportedLimit(limit) {
-		return spendLimitModel{
-			AmountCents: types.Int64Value(limit.ThresholdAmount),
-			Currency:    types.StringValue(limit.Currency),
-			Interval:    types.StringValue(limit.Interval),
-		}
+		amount = limit.ThresholdAmount
 	}
-	currency := limit.Currency
-	if currency == "" {
-		currency = "USD"
-	}
-	interval := limit.Interval
-	if interval == "" {
-		interval = "month"
-	}
-	return spendLimitModel{
-		AmountCents: types.Int64Value(0),
-		Currency:    types.StringValue(currency),
-		Interval:    types.StringValue(interval),
-	}
-}
-
-func deliveryFailedWithConfirmation(err error) bool {
-	var deliveryErr *openaiapi.DeliveryError
-	if errors.As(err, &deliveryErr) {
-		return deliveryErr.Confirmed()
-	}
-	var apiErr interface{ StatusCode() int }
-	return errors.As(err, &apiErr)
+	return spendLimitModel{AmountCents: types.Int64Value(amount), Currency: types.StringValue("USD"), Interval: types.StringValue("month")}
 }
 
 func clearMatchingRecovery(journalPath, keyID string) error {
@@ -412,7 +353,6 @@ func isHTTPStatus(err error, status int) bool {
 
 var _ resource.Resource = (*serviceAccountAPIKeyResource)(nil)
 var _ resource.ResourceWithConfigure = (*serviceAccountAPIKeyResource)(nil)
-var _ resource.ResourceWithImportState = (*serviceAccountAPIKeyResource)(nil)
 
 type positiveLimitValidator struct{}
 type fixedValueValidator struct {
@@ -420,7 +360,7 @@ type fixedValueValidator struct {
 	Name     string
 }
 type repositoryValidator struct{}
-type nonEmptyStringValidator struct{ AttributeName string }
+type secretNameValidator struct{}
 
 func (positiveLimitValidator) Description(context.Context) string {
 	return "Must be at least one cent."
@@ -472,19 +412,22 @@ func (repositoryValidator) ValidateString(_ context.Context, req validator.Strin
 	}
 }
 
-func (v nonEmptyStringValidator) Description(context.Context) string {
-	return "Must not be empty."
+var secretNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func (secretNameValidator) Description(context.Context) string {
+	return "Use only letters, digits, or underscores; start with a letter or underscore and do not use the GITHUB_ prefix."
 }
 
-func (v nonEmptyStringValidator) MarkdownDescription(ctx context.Context) string {
+func (v secretNameValidator) MarkdownDescription(ctx context.Context) string {
 	return v.Description(ctx)
 }
 
-func (v nonEmptyStringValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+func (v secretNameValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	if strings.TrimSpace(req.ConfigValue.ValueString()) == "" {
-		resp.Diagnostics.AddAttributeError(req.Path, fmt.Sprintf("Invalid %s", v.AttributeName), fmt.Sprintf("The %s value must not be empty.", v.AttributeName))
+	name := req.ConfigValue.ValueString()
+	if !secretNamePattern.MatchString(name) || strings.HasPrefix(strings.ToUpper(name), "GITHUB_") {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid delivery_target.secret_name", v.Description(ctx))
 	}
 }

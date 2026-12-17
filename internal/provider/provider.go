@@ -2,13 +2,12 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/PrisaMedia-Public/terraform-provider-openai-access/internal/openaiapi"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -113,14 +112,9 @@ func (p *OpenAIProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	if config.BaseURL.IsNull() || baseURL == "" {
 		baseURL = "https://api.openai.com/v1"
 	}
-	parsed, err := url.Parse(baseURL)
-	isOpenAIHTTPS := err == nil && parsed.Scheme == "https" && strings.EqualFold(parsed.Hostname(), "api.openai.com")
-	if err != nil || parsed.Host == "" || (!isOpenAIHTTPS && !isLoopbackHTTP(parsed)) {
-		resp.Diagnostics.AddError("Invalid OpenAI API base URL", "base_url must use HTTPS (HTTP is allowed only for loopback testing).")
-		return
-	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		resp.Diagnostics.AddError("Invalid OpenAI API base URL", "base_url cannot contain user information, a query, or a fragment.")
+	parsed, err := validateBaseURL(baseURL, "api.openai.com", "base_url")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid OpenAI API base URL", err.Error())
 		return
 	}
 	if strings.TrimRight(parsed.Path, "/") != "/v1" {
@@ -131,19 +125,11 @@ func (p *OpenAIProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	if config.GitHubBaseURL.IsNull() || githubBaseURL == "" {
 		githubBaseURL = "https://api.github.com"
 	}
-	githubParsed, err := url.Parse(githubBaseURL)
-	isGitHubHTTPS := err == nil && githubParsed.Scheme == "https" && strings.EqualFold(githubParsed.Hostname(), "api.github.com")
-	if err != nil || githubParsed.Host == "" || (!isGitHubHTTPS && !isLoopbackHTTP(githubParsed)) {
-		resp.Diagnostics.AddError("Invalid GitHub API base URL", "github_base_url must use HTTPS (HTTP is allowed only for loopback testing).")
+	if _, err := validateBaseURL(githubBaseURL, "api.github.com", "github_base_url"); err != nil {
+		resp.Diagnostics.AddError("Invalid GitHub API base URL", err.Error())
 		return
 	}
-	if githubParsed.User != nil || githubParsed.RawQuery != "" || githubParsed.Fragment != "" {
-		resp.Diagnostics.AddError("Invalid GitHub API base URL", "github_base_url cannot contain user information, a query, or a fragment.")
-		return
-	}
-
-	httpClient := &http.Client{Timeout: 30 * time.Second}
-	client := openaiapi.NewClient(strings.TrimRight(baseURL, "/"), adminKey, httpClient)
+	client := openaiapi.NewClient(strings.TrimRight(baseURL, "/"), adminKey, nil)
 	client.ConfigureGitHub(strings.TrimRight(githubBaseURL, "/"), githubToken)
 	resp.ResourceData = providerData{
 		client:      client,
@@ -157,6 +143,17 @@ func (p *OpenAIProvider) Resources(_ context.Context) []func() resource.Resource
 
 func (p *OpenAIProvider) DataSources(_ context.Context) []func() datasource.DataSource {
 	return nil
+}
+
+func validateBaseURL(raw, host, attribute string) (*url.URL, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || (!(parsed.Scheme == "https" && strings.EqualFold(parsed.Hostname(), host)) && !isLoopbackHTTP(parsed)) {
+		return nil, fmt.Errorf("%s must use HTTPS (HTTP is allowed only for loopback testing).", attribute)
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, fmt.Errorf("%s cannot contain user information, a query, or a fragment.", attribute)
+	}
+	return parsed, nil
 }
 
 func isLoopbackHTTP(u *url.URL) bool {
