@@ -1,16 +1,18 @@
 # Terraform Provider for OpenAI Access
 
-An independent provider for creating and managing API keys for existing OpenAI service accounts, with a monthly spending limit per key.
+An independent provider for creating and managing API keys for existing OpenAI service accounts, with a monthly spending limit per key and one-time delivery to GitHub Actions secrets.
 
 ## Usage
 
-The admin key is read from `OPENAI_ADMIN_KEY`. Terraform also stores the new key in state and saved plans, even when the attribute is sensitive. Protect both as credentials; do not print `api_key` with `terraform output -raw` or JSON output outside a secure environment.
+The provider reads the OpenAI admin key from `OPENAI_ADMIN_KEY` and the GitHub token from `GITHUB_TOKEN` unless set explicitly in provider config.
+
+The created API key secret is **not stored** in Terraform state, plans, outputs, diagnostics, or provider recovery records. It is returned once by OpenAI and immediately encrypted for GitHub delivery.
 
 ```hcl
 terraform {
   required_providers {
     openaiaccess = {
-      source  = "vmvarela/openai-access"
+      source  = "prisamedia-public/openai-access"
       version = "~> 0.1"
     }
   }
@@ -19,25 +21,38 @@ terraform {
 provider "openaiaccess" {
   # Must be an absolute, durable path reused for every run.
   recovery_dir = "/var/lib/openaiaccess/recovery"
+
+  # Optional when env vars are set:
+  # admin_api_key = var.openai_admin_key
+  # github_token  = var.github_token
 }
 
 resource "openaiaccess_service_account_api_key" "app" {
   project_id         = "proj_..."
   service_account_id = "svcacct_..."
-  spend_limit        = 2500 # USD 25 per month, in cents
-}
 
-output "service_account_api_key" {
-  value     = openaiaccess_service_account_api_key.app.api_key
-  sensitive = true
+  spend_limit = {
+    amount_cents = 2500 # USD 25 per month
+    currency     = "USD"
+    interval     = "month"
+  }
+
+  delivery_target = {
+    repository  = "owner/repo"
+    secret_name = "OPENAI_API_KEY"
+  }
 }
 ```
 
-The full key is available only in the creation response. `sensitive` hides the value from normal Terraform output, but does not remove it from state, saved plans, or their JSON representation. Protect the backend, its history, and any plans as secrets. Import and subsequent reads cannot recover the full key; if it is lost, revoke that key and create another.
+The full key is available only in the OpenAI creation response. The provider does not expose it after delivery. Import and subsequent reads cannot recover it; if it is lost, revoke that key and create another.
 
 ## Changes, Import, and Deletion
 
-Changing `spend_limit` in HCL updates the same key without replacing it. The limit is an integer of at least 1, in USD cents, with the fixed `month` interval. Read only refreshes metadata; it does not modify OpenAI. A manual remote change will appear as drift against HCL, but will not be corrected until an `apply` is requested. If the key has no limit or its limit uses an unsupported currency or interval, refresh records `0` as a drift marker; the next apply restores the configured USD/month limit in place.
+Changing `spend_limit` updates the same key in place. `amount_cents` must be at least `1`, `currency` must be `USD`, and `interval` must be `month`.
+
+Changing `delivery_target` forces resource replacement. The provider validates the target before key issuance by requesting the repository Actions public key.
+
+Read and import are metadata-only operations: they never create keys and never auto-correct limits. A manual remote change appears as drift and is only reconciled on `apply`. If a key has no supported spend limit, refresh stores `amount_cents = 0` as the drift marker while preserving interval/currency metadata.
 
 Import a key by specifying the project, service account, and key ID:
 
@@ -47,20 +62,27 @@ terraform import \
   proj_.../svcacct_.../key_...
 ```
 
-Import preserves metadata and leaves `api_key` empty. When the resource is deleted, the provider revokes only the managed ID; if it no longer exists, deletion is considered complete. It does not delete the service account or other keys.
+When the resource is deleted, the provider revokes only the managed OpenAI key ID; if it no longer exists, deletion is considered complete. It does not delete the service account or other keys.
+
+Deletion does **not** remove the GitHub Actions secret by default. The provider cannot safely determine whether the secret is shared or manually managed.
 
 ## Recovering from an Uncertain Creation
 
-Before sending the request, the provider creates a local JSON record in `recovery_dir` that does not contain the key. If the creation response or rollback revocation cannot be confirmed, it does not retry: it blocks new key creation for that project and service account until the record is reconciled. A successful response is also recorded until a subsequent read confirms the ID and full key in state; importing the ID without the key does not clear the record. Confirmed revocation or confirmed absence of the recorded key clears its matching record.
+Before sending the request, the provider creates a local JSON record in `recovery_dir` that never contains the key secret. The record stores metadata only (project, service account, requested amount, and eventually key ID).
 
-Always use the same durable path in the environment running Terraform. An ephemeral directory or a different one per runner does not protect against a creation whose result was lost; the provider cannot verify that the path is durable. Key creations for the same account must run in separate applies: a successful creation remains blocked until a later refresh confirms the ID.
+If key creation, delivery, or rollback revocation is ambiguous, the provider does not retry automatically and keeps the record so future applies remain blocked for that project/service account until manual reconciliation.
+
+If the create response is invalid, or GitHub delivery is confirmed to have failed, the provider attempts to revoke only the newly created key.
+
+Always use the same durable path in the environment running Terraform. An ephemeral directory or a different one per runner does not protect against a creation whose result was lost; the provider cannot verify that the path is durable. For a confirmed successful creation and confirmed delivery, the provider clears the matching local record automatically.
 
 To resolve a block:
 
-1. Stop new applies and inspect the corresponding JSON record in `recovery_dir`; it contains the project, account, requested limit, and, if received, the key ID.
-2. Check the outcome in OpenAI using that metadata. An empty or delayed list does not prove that the key was not created.
-3. If the key exists and state was saved, run a refresh so the provider can confirm its ID. If state was not saved or the secret value was lost, revoke the identified key and confirm the revocation.
-4. Manually delete its JSON record only after the attempt is resolved. If you cannot determine what happened, do not delete the record or retry.
+1. Stop new applies and inspect the corresponding JSON record in `recovery_dir`.
+2. Check OpenAI for the key outcome using the recorded metadata.
+3. Check GitHub repository secrets for the `delivery_target` outcome.
+4. If needed, revoke the recorded key ID in OpenAI and update/remove the GitHub secret manually.
+5. Manually delete the JSON record only after the outcome is fully resolved.
 
 Do not use the same `recovery_dir` with processes that do not share persistent, coordinated storage. The file prevents concurrent retries for the same account in a shared directory, but does not replace Terraform backend locking.
 

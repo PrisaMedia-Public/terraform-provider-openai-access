@@ -2,6 +2,8 @@ package openaiapi
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/nacl/box"
 )
 
 const fakeAdminKey = "sk-admin-synthetic-token"
@@ -130,6 +134,90 @@ func TestDeleteProjectKey(t *testing.T) {
 		DeleteProjectKey(context.Background(), "project-1", "key-1"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestGetGitHubRepoPublicKey(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		assertGitHubRequest(t, r, http.MethodGet, "/repos/owner/repo/actions/secrets/public-key")
+		_, _ = fmt.Fprint(w, `{"key_id":"kid-1","key":"W11jhsfNfzn2h6A0E4j64UR7YBY2NU4f0NfH9li6Mm4="}`)
+	}))
+	defer server.Close()
+
+	c := NewClient("https://example.invalid/v1", fakeAdminKey, server.Client())
+	c.ConfigureGitHub(server.URL, "ghs-synthetic-token")
+	key, err := c.GetGitHubRepoPublicKey(context.Background(), "owner/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key.KeyID != "kid-1" || key.Key == "" {
+		t.Fatalf("public key = %#v", key)
+	}
+}
+
+func TestDeliverGitHubActionsSecretEncryptsPayload(t *testing.T) {
+	_, public, err := box.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey := base64.StdEncoding.EncodeToString(public[:])
+	received := map[string]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		assertGitHubRequest(t, r, http.MethodPut, "/repos/owner/repo/actions/secrets/OPENAI_API_KEY")
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+
+	c := NewClient("https://example.invalid/v1", fakeAdminKey, server.Client())
+	c.ConfigureGitHub(server.URL, "ghs-synthetic-token")
+	err = c.DeliverGitHubActionsSecret(context.Background(),
+		GitHubDeliveryTarget{Repository: "owner/repo", SecretName: "OPENAI_API_KEY"},
+		GitHubPublicKey{KeyID: "kid-1", Key: publicKey},
+		"sk-FAKE-TEST-SECRET")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(received["encrypted_value"], "sk-FAKE-TEST-SECRET") {
+		t.Fatalf("encrypted payload leaked plaintext: %#v", received)
+	}
+	if received["key_id"] != "kid-1" || received["encrypted_value"] == "" {
+		t.Fatalf("payload = %#v", received)
+	}
+}
+
+func TestDeliverGitHubActionsSecretErrors(t *testing.T) {
+	t.Run("confirmed failure on status", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer server.Close()
+		c := NewClient("https://example.invalid/v1", fakeAdminKey, server.Client())
+		c.ConfigureGitHub(server.URL, "ghs-synthetic-token")
+		err := c.DeliverGitHubActionsSecret(context.Background(), GitHubDeliveryTarget{Repository: "owner/repo", SecretName: "OPENAI_API_KEY"}, GitHubPublicKey{KeyID: "kid", Key: "W11jhsfNfzn2h6A0E4j64UR7YBY2NU4f0NfH9li6Mm4="}, "sk-FAKE-TEST-SECRET")
+		var deliveryErr *DeliveryError
+		if !errors.As(err, &deliveryErr) || !deliveryErr.Confirmed() {
+			t.Fatalf("error = %#v, want confirmed DeliveryError", err)
+		}
+	})
+	t.Run("unresolved failure on transport", func(t *testing.T) {
+		client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("transport includes sk-FAKE-TEST-SECRET")
+		})}
+		c := NewClient("https://example.invalid/v1", fakeAdminKey, client)
+		c.ConfigureGitHub("https://api.github.com", "ghs-synthetic-token")
+		err := c.DeliverGitHubActionsSecret(context.Background(), GitHubDeliveryTarget{Repository: "owner/repo", SecretName: "OPENAI_API_KEY"}, GitHubPublicKey{KeyID: "kid", Key: "W11jhsfNfzn2h6A0E4j64UR7YBY2NU4f0NfH9li6Mm4="}, "sk-FAKE-TEST-SECRET")
+		var deliveryErr *DeliveryError
+		if !errors.As(err, &deliveryErr) || deliveryErr.Confirmed() {
+			t.Fatalf("error = %#v, want unresolved DeliveryError", err)
+		}
+		if strings.Contains(err.Error(), "sk-FAKE-TEST-SECRET") {
+			t.Fatalf("delivery error leaked secret: %v", err)
+		}
+	})
 }
 
 func TestDeleteProjectKeyRejectsInvalidConfirmation(t *testing.T) {
@@ -341,6 +429,19 @@ func assertRequest(t *testing.T, r *http.Request, method, path string) {
 	}
 	if got, want := r.Header.Get("Authorization"), "Bearer "+fakeAdminKey; got != want {
 		t.Errorf("Authorization = %q, want bearer token", got)
+	}
+}
+
+func assertGitHubRequest(t *testing.T, r *http.Request, method, path string) {
+	t.Helper()
+	if r.Method != method {
+		t.Errorf("method = %s, want %s", r.Method, method)
+	}
+	if r.URL.Path != path {
+		t.Errorf("path = %s, want %s", r.URL.Path, path)
+	}
+	if got, want := r.Header.Get("Authorization"), "Bearer ghs-synthetic-token"; got != want {
+		t.Errorf("Authorization = %q, want GitHub bearer token", got)
 	}
 }
 

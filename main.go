@@ -5,9 +5,9 @@ import (
 	"flag"
 	"log"
 
+	openaiaccessprovider "github.com/PrisaMedia-Public/terraform-provider-openai-access/internal/provider"
 	frameworkprovider "github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
-	openaiaccessprovider "github.com/vmvarela/terraform-provider-openai-access/internal/provider"
 )
 
 var version = "dev"
@@ -20,7 +20,7 @@ func main() {
 	if err := providerserver.Serve(context.Background(), func() frameworkprovider.Provider {
 		return openaiaccessprovider.New(version)
 	}, providerserver.ServeOpts{
-		Address: "registry.terraform.io/vmvarela/openai-access",
+		Address: "registry.terraform.io/prisamedia-public/openai-access",
 		Debug:   debug,
 	}); err != nil {
 		log.Fatal(err)

@@ -10,12 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PrisaMedia-Public/terraform-provider-openai-access/internal/openaiapi"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	providerschema "github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/vmvarela/terraform-provider-openai-access/internal/openaiapi"
 )
 
 type OpenAIProvider struct {
@@ -23,9 +23,11 @@ type OpenAIProvider struct {
 }
 
 type providerModel struct {
-	AdminAPIKey types.String `tfsdk:"admin_api_key"`
-	RecoveryDir types.String `tfsdk:"recovery_dir"`
-	BaseURL     types.String `tfsdk:"base_url"`
+	AdminAPIKey   types.String `tfsdk:"admin_api_key"`
+	GitHubToken   types.String `tfsdk:"github_token"`
+	RecoveryDir   types.String `tfsdk:"recovery_dir"`
+	BaseURL       types.String `tfsdk:"base_url"`
+	GitHubBaseURL types.String `tfsdk:"github_base_url"`
 }
 
 type providerData struct {
@@ -55,9 +57,18 @@ func (p *OpenAIProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 				Required:    true,
 				Description: "Persistent local directory for non-secret issuance recovery records.",
 			},
+			"github_token": providerschema.StringAttribute{
+				Optional:    true,
+				Sensitive:   true,
+				Description: "GitHub token with repository secrets write access. Defaults to the GITHUB_TOKEN environment variable.",
+			},
 			"base_url": providerschema.StringAttribute{
 				Optional:    true,
 				Description: "OpenAI API base URL. Defaults to https://api.openai.com/v1; override for local testing.",
+			},
+			"github_base_url": providerschema.StringAttribute{
+				Optional:    true,
+				Description: "GitHub API base URL. Defaults to https://api.github.com; override for local testing.",
 			},
 		},
 	}
@@ -76,6 +87,14 @@ func (p *OpenAIProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	}
 	if strings.TrimSpace(adminKey) == "" {
 		resp.Diagnostics.AddError("Missing OpenAI admin API key", "Set admin_api_key or OPENAI_ADMIN_KEY.")
+		return
+	}
+	githubToken := config.GitHubToken.ValueString()
+	if config.GitHubToken.IsNull() || githubToken == "" {
+		githubToken = os.Getenv("GITHUB_TOKEN")
+	}
+	if strings.TrimSpace(githubToken) == "" {
+		resp.Diagnostics.AddError("Missing GitHub token", "Set github_token or GITHUB_TOKEN.")
 		return
 	}
 
@@ -108,10 +127,26 @@ func (p *OpenAIProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		resp.Diagnostics.AddError("Invalid OpenAI API base URL", "base_url must end in /v1.")
 		return
 	}
+	githubBaseURL := config.GitHubBaseURL.ValueString()
+	if config.GitHubBaseURL.IsNull() || githubBaseURL == "" {
+		githubBaseURL = "https://api.github.com"
+	}
+	githubParsed, err := url.Parse(githubBaseURL)
+	isGitHubHTTPS := err == nil && githubParsed.Scheme == "https" && strings.EqualFold(githubParsed.Hostname(), "api.github.com")
+	if err != nil || githubParsed.Host == "" || (!isGitHubHTTPS && !isLoopbackHTTP(githubParsed)) {
+		resp.Diagnostics.AddError("Invalid GitHub API base URL", "github_base_url must use HTTPS (HTTP is allowed only for loopback testing).")
+		return
+	}
+	if githubParsed.User != nil || githubParsed.RawQuery != "" || githubParsed.Fragment != "" {
+		resp.Diagnostics.AddError("Invalid GitHub API base URL", "github_base_url cannot contain user information, a query, or a fragment.")
+		return
+	}
 
 	httpClient := &http.Client{Timeout: 30 * time.Second}
+	client := openaiapi.NewClient(strings.TrimRight(baseURL, "/"), adminKey, httpClient)
+	client.ConfigureGitHub(strings.TrimRight(githubBaseURL, "/"), githubToken)
 	resp.ResourceData = providerData{
-		client:      openaiapi.NewClient(strings.TrimRight(baseURL, "/"), adminKey, httpClient),
+		client:      client,
 		recoveryDir: recoveryDir,
 	}
 }
